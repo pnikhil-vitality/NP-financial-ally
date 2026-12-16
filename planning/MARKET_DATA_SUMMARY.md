@@ -1,6 +1,8 @@
 # Market Data Backend — Summary
 
-**Status:** Complete, tested, reviewed, all issues resolved.
+**Status:** Built and tested. A 2026-12-16 review of the Massive API found open issues (below).
+
+Detailed docs: `MASSIVE_API.md`, `MARKET_INTERFACE.md`, `MARKET_SIMULATOR.md` (all in `planning/`).
 
 ## What Was Built
 
@@ -44,7 +46,7 @@ MarketDataSource (ABC)
 
 ## Test Suite
 
-**73 tests, all passing.** 6 test modules in `backend/tests/market/`.
+**75 tests, all passing.** 6 test modules in `backend/tests/market/`.
 
 | Module | Tests | Coverage |
 |--------|-------|----------|
@@ -102,3 +104,14 @@ await source.remove_ticker("GOOGL")
 # Shutdown
 await source.stop()
 ```
+
+## Open Issues (2026-12-16)
+
+Details and proposed fixes are in the docs above. Each needs the user's decision before the Market Data agent changes code.
+
+1. **Fixed 2026-12-16 (75 market tests pass): Massive mode never priced anything.** `massive_client.py` reads `snap.last_trade.timestamp`, but the real `LastTrade` only has `sip_timestamp` (ns). Every snapshot is skipped. The tests miss it because their mocks set `.timestamp`.
+2. **Major: a free Massive key gets no prices.** The Basic plan has no snapshot access. PLAN §6's "free tier: poll every 15s" doesn't work; an end-of-day mode is proposed.
+3. **Major: restarting resets simulator prices to the seeds**, while positions keep their cost, which creates false P&L jumps.
+4. **Major: random events dominate simulator volatility** (~10% per hour, against ~0.5% from GBM).
+5. **Minor:** `massive` pinned at 2.2.0 (current 2.14.0); repeated 401/403 log spam; no seedable RNG.
+

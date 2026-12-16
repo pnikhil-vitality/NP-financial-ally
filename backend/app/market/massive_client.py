@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 from massive import RESTClient
 from massive.rest.models import SnapshotMarketType
@@ -12,6 +13,24 @@ from .cache import PriceCache
 from .interface import MarketDataSource
 
 logger = logging.getLogger(__name__)
+
+
+def _to_seconds(ts: float | None) -> float:
+    """Convert a Massive timestamp to Unix seconds.
+
+    Massive mixes units: trade/quote times and `updated` are nanoseconds,
+    aggregate bars are milliseconds. Pick the unit by magnitude; fall back to
+    now when the timestamp is missing.
+    """
+    if not ts:
+        return time.time()
+    if ts > 1e17:  # nanoseconds
+        return ts / 1e9
+    if ts > 1e14:  # microseconds
+        return ts / 1e6
+    if ts > 1e11:  # milliseconds
+        return ts / 1e3
+    return float(ts)
 
 
 class MassiveDataSource(MarketDataSource):
@@ -98,13 +117,20 @@ class MassiveDataSource(MarketDataSource):
             processed = 0
             for snap in snapshots:
                 try:
-                    price = snap.last_trade.price
-                    # Massive timestamps are Unix milliseconds → convert to seconds
-                    timestamp = snap.last_trade.timestamp / 1000.0
+                    # LastTrade has `price` (JSON "p") and `sip_timestamp`
+                    # (JSON "t", nanoseconds); there is no `.timestamp`.
+                    trade = snap.last_trade
+                    price = trade.price if trade else None
+                    if not price and snap.day:
+                        price = snap.day.close  # no trade yet: use the day bar
+                    if not price:
+                        logger.debug("No price yet for %s", snap.ticker)
+                        continue
+                    ts = trade.sip_timestamp if trade else None
                     self._cache.update(
                         ticker=snap.ticker,
                         price=price,
-                        timestamp=timestamp,
+                        timestamp=_to_seconds(ts or snap.updated),
                     )
                     processed += 1
                 except (AttributeError, TypeError) as e:
