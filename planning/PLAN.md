@@ -64,7 +64,7 @@ The user runs a single Docker command (or a provided start script). A browser op
 
 - **Frontend**: Next.js with TypeScript, built as a static export (`output: 'export'`), served by FastAPI as static files
 - **Backend**: FastAPI (Python), managed as a `uv` project
-- **Database**: SQLite, single file at `db/finally.db`, volume-mounted for persistence
+- **Database**: SQLite, a single file at `DB_PATH` (Section 5), kept in a Docker volume for persistence
 - **Real-time data**: Server-Sent Events (SSE) — simpler than WebSockets, one-way server→client push, works everywhere
 - **AI integration**: LiteLLM → OpenRouter (Cerebras for fast inference), with structured outputs for trade execution
 - **Market data**: Environment-variable driven — simulator by default, real data via Massive API if key provided
@@ -101,7 +101,7 @@ finally/
 │   ├── start_windows.ps1     # Launch Docker container (Windows PowerShell)
 │   └── stop_windows.ps1      # Stop Docker container (Windows PowerShell)
 ├── test/                     # Playwright E2E tests + docker-compose.test.yml
-├── db/                       # Volume mount target (SQLite file lives here at runtime)
+├── db/                       # SQLite location for local dev (Docker uses a named volume, Section 11)
 │   └── .gitkeep              # Directory exists in repo; finally.db is gitignored
 ├── Dockerfile                # Multi-stage build (Node → Python)
 ├── docker-compose.yml        # Optional convenience wrapper
@@ -113,8 +113,8 @@ finally/
 
 - **`frontend/`** is a self-contained Next.js project. It knows nothing about Python. It talks to the backend via `/api/*` endpoints and `/api/stream/*` SSE endpoints. Internal structure is up to the Frontend Engineer agent.
 - **`backend/`** is a self-contained uv project with its own `pyproject.toml`. It owns all server logic including database initialization, schema, seed data, API routes, SSE streaming, market data, and LLM integration. Internal structure is up to the Backend/Market Data agents.
-- **`backend/db/`** contains schema SQL definitions and seed logic. The backend lazily initializes the database on first request — creating tables and seeding default data if the SQLite file doesn't exist or is empty.
-- **`db/`** at the top level is the runtime volume mount point. The SQLite file (`db/finally.db`) is created here by the backend and persists across container restarts via Docker volume.
+- **`backend/db/`** contains schema SQL definitions and seed logic. The backend initializes the database at startup (Section 7) — creating tables and seeding default data if the SQLite file doesn't exist or is empty.
+- **`db/`** at the top level is where the SQLite file (`db/finally.db`) lives when the backend runs locally, outside Docker. In Docker the file lives in a named volume mounted at `/app/db` (Section 11).
 - **`planning/`** contains project-wide documentation, including this plan. All agents reference files here as the shared contract.
 - **`test/`** contains Playwright E2E tests and supporting infrastructure (e.g., `docker-compose.test.yml`). Unit tests live within `frontend/` and `backend/` respectively, following each framework's conventions.
 - **`scripts/`** contains start/stop scripts that wrap Docker commands.
@@ -133,6 +133,10 @@ MASSIVE_API_KEY=
 
 # Optional: Set to "true" for deterministic mock LLM responses (testing)
 LLM_MOCK=false
+
+# Optional: runtime paths (the Dockerfile sets both; defaults suit local dev)
+DB_PATH=
+STATIC_DIR=
 ```
 
 ### Behavior
@@ -140,6 +144,8 @@ LLM_MOCK=false
 - If `MASSIVE_API_KEY` is set and non-empty → backend uses Massive REST API for market data
 - If `MASSIVE_API_KEY` is absent or empty → backend uses the built-in market simulator
 - If `LLM_MOCK=true` → backend returns deterministic mock LLM responses (for E2E tests)
+- `DB_PATH` is the SQLite file. Default: `db/finally.db` under the repo root, resolved from the backend's own location, not the working directory. The Dockerfile sets `DB_PATH=/app/db/finally.db`
+- `STATIC_DIR` is the frontend build served at `/`. The Dockerfile sets `STATIC_DIR=/app/static`. If it is unset or the directory doesn't exist (local dev), the backend serves the API only
 - The backend reads `.env` from the project root (mounted into the container or read via docker `--env-file`)
 
 ---
@@ -187,6 +193,7 @@ Both the simulator and the Massive client implement the same abstract interface.
 - The backend records each ticker's first price since server start as its **open price** (for simulator tickers, the seed price)
 - The watchlist "change %" is measured against the open price: `(price - open_price) / open_price * 100`
 - The open price is in memory only and resets when the server restarts
+- Backend API records it, since the completed `PriceCache` has no open-price field: a small tracker stores a ticker's price the first time it appears in the cache. When a ticker stops being tracked, its open price is cleared, so a re-added ticker gets a fresh one
 
 ### SSE Streaming
 
@@ -201,9 +208,9 @@ Both the simulator and the Massive client implement the same abstract interface.
 
 ## 7. Database
 
-### SQLite with Lazy Initialization
+### SQLite with Automatic Initialization
 
-The backend checks for the SQLite database on startup (or first request). If the file doesn't exist or tables are missing, it creates the schema and seeds default data. This means:
+The backend initializes the SQLite database at startup, in the FastAPI lifespan, before it starts the market data source (which needs the watchlist and position tickers from the database). If the file doesn't exist or tables are missing, it creates the schema and seeds default data. This means:
 
 - No separate migration step
 - No manual database setup
@@ -243,7 +250,7 @@ All tables include a `user_id` column defaulting to `"default"`. This is hardcod
 - `price` REAL
 - `executed_at` TEXT (ISO timestamp)
 
-**portfolio_snapshots** — Portfolio value over time (for P&L chart). Recorded every 30 seconds by a background task, and immediately after each trade execution.
+**portfolio_snapshots** — Portfolio value over time (for P&L chart). Recorded every 30 seconds by a background task, and immediately after each trade execution. A snapshot is skipped while any held ticker has no price in the cache, so the P&L chart never records a false drop.
 - `id` TEXT PRIMARY KEY (UUID)
 - `user_id` TEXT (default: `"default"`)
 - `total_value` REAL
@@ -306,6 +313,7 @@ All timestamps stored in the database and returned by REST endpoints are ISO 860
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | `/api/chat` | Send a message, receive complete JSON response (message + executed actions) |
+| GET | `/api/chat/history` | Recent conversation, so the chat panel survives a page reload |
 
 ### System
 | Method | Path | Description |
@@ -316,7 +324,12 @@ All timestamps stored in the database and returned by REST endpoints are ISO 860
 
 These shapes are the contract between the backend and frontend agents. Neither side changes them without updating this section first (see Section 13). Example values are illustrative.
 
-**Errors** (all endpoints): FastAPI's standard shape, `{"detail": "Insufficient cash: need $1905.00, have $500.00"}`. Status codes: `400` for a rejected trade or invalid input, `404` for a ticker not on the watchlist, `409` for a duplicate watchlist add, `422` for a malformed request body.
+**Errors**: a string `detail`, e.g. `{"detail": "Insufficient cash: need $1905.00, have $500.00"}`, except `422`, where `detail` is FastAPI's list of validation errors. Status codes:
+- `400`: a rejected trade or an invalid value (quantity ≤ 0, `side` not `buy`/`sell`, bad ticker format)
+- `404`: a ticker not on the watchlist
+- `409`: a duplicate watchlist add
+- `422`: only a body that isn't valid JSON, is missing a field, or has a wrong type. Pydantic request models check types only; value rules are checked in code and return `400`, so the frontend can show `detail` as text
+- `502`: the AI assistant failed (Section 9, Failures)
 
 **`GET /api/stream/prices`** — one event per change, all tracked tickers together:
 
@@ -340,7 +353,9 @@ data: {"AAPL": {"ticker": "AAPL", "price": 190.52, "previous_price": 190.48, "ti
 }
 ```
 
-`weight` is the position's share of `positions_value` (for the heatmap). `pnl_percent` is a percentage.
+`weight` is the position's share of `positions_value` (for the heatmap), and `0` when `positions_value` is `0`. `pnl_percent` is a percentage.
+
+If a held ticker has no price in the cache (e.g. Massive before its first poll), it is valued at `avg_cost` and returned with `current_price: null`, `unrealized_pnl: 0` and `pnl_percent: 0`.
 
 **`POST /api/portfolio/trade`** — request `{"ticker": "AAPL", "side": "buy", "quantity": 10}` → `200`
 
@@ -375,7 +390,13 @@ data: {"AAPL": {"ticker": "AAPL", "price": 190.52, "previous_price": 190.48, "ti
 }
 ```
 
-`status` is `"executed"` or `"failed"`; `price` is `null` on a failed trade. The same `trades` and `watchlist_changes` are what get stored in `chat_messages.actions`.
+`side` is `"buy"` or `"sell"`; `action` is `"add"` or `"remove"`. `status` is `"executed"` or `"failed"`; `price` is `null` on a failed trade. A failed action's `error` is the same message the REST endpoint would return. The same `trades` and `watchlist_changes` are what get stored in `chat_messages.actions`.
+
+**`GET /api/chat/history`** → `200`. The last 50 messages, oldest first. `trades` and `watchlist_changes` are `[]` for user messages.
+
+```json
+{"messages": [{"id": "uuid", "role": "assistant", "content": "Bought 10 AAPL at $190.50.", "trades": [{"ticker": "AAPL", "side": "buy", "quantity": 10, "status": "executed", "price": 190.5, "error": null}], "watchlist_changes": [], "created_at": "2026-12-15T10:30:00Z"}]}
+```
 
 **`GET /api/health`** → `200` `{"status": "ok"}`
 
@@ -387,6 +408,8 @@ When writing code to make calls to LLMs, use cerebras-inference skill to use Lit
 
 There is an OPENROUTER_API_KEY in the .env file in the project root.
 
+The call must not block the server: use `litellm.acompletion` (or run `completion` with `asyncio.to_thread`), with a 30-second timeout. A synchronous call inside an async route freezes the price simulator and every SSE stream until the LLM replies.
+
 ### How It Works
 
 When the user sends a chat message, the backend:
@@ -397,7 +420,7 @@ When the user sends a chat message, the backend:
 4. Calls the LLM via LiteLLM → OpenRouter, requesting structured output, using the cerebras-inference skill
 5. Parses the complete structured JSON response
 6. Auto-executes any watchlist changes first, then any trades, in the order given (so the AI can add a ticker and buy it in one reply)
-7. Stores the message and executed actions in `chat_messages`
+7. Stores the user message, and the assistant message with its executed actions, in `chat_messages`
 8. Returns the complete JSON response to the frontend (no token-by-token streaming — Cerebras inference is fast enough that a loading indicator is sufficient)
 
 ### Structured Output Schema
@@ -419,6 +442,12 @@ The LLM is instructed to respond with JSON matching this schema:
 - `message` (required): The conversational text shown to the user
 - `trades` (optional): Array of trades to auto-execute. Each trade follows the Trading Rules in Section 7, exactly like a manual trade
 - `watchlist_changes` (optional): Array of watchlist modifications
+- Allowed values, lowercase: `side` is `"buy"` or `"sell"`; `action` is `"add"` or `"remove"`
+
+### Failures
+
+- If the LLM call errors or times out, `OPENROUTER_API_KEY` is missing while `LLM_MOCK=false`, or the reply fails schema validation twice (one retry), `POST /api/chat` returns `502` `{"detail": "AI assistant unavailable: <reason>"}`
+- On failure the user message is still stored, no assistant message is stored, and no actions run
 
 ### Auto-Execution
 
@@ -471,7 +500,7 @@ The frontend is a single-page application with a dense, terminal-inspired layout
 - **P&L chart** — line chart showing total portfolio value over time, using data from `portfolio_snapshots`
 - **Positions table** — tabular view of all positions: ticker, quantity, avg cost, current price, unrealized P&L, % change
 - **Trade bar** — simple input area: ticker field, quantity field, buy button, sell button. Market orders, instant fill.
-- **AI chat panel** — docked/collapsible sidebar. Message input, scrolling conversation history, loading indicator while waiting for LLM response. Trade executions and watchlist changes shown inline as confirmations.
+- **AI chat panel** — docked/collapsible sidebar. Message input, scrolling conversation history (loaded from `GET /api/chat/history` on page load), loading indicator while waiting for LLM response. Trade executions and watchlist changes shown inline as confirmations.
 - **Header** — portfolio total value (updating live), connection status indicator, cash balance
 
 ### Technical Notes
@@ -495,14 +524,15 @@ Stage 1: Node 24 slim
 
 Stage 2: Python 3.12 slim
   - Install uv
-  - Copy backend/
+  - WORKDIR /app; copy backend/ into /app/backend
   - uv sync (install Python dependencies from lockfile)
-  - Copy frontend build output into a static/ directory
+  - Copy frontend build output into /app/static
+  - Set DB_PATH=/app/db/finally.db and STATIC_DIR=/app/static
   - Expose port 8000
   - CMD: uvicorn serving FastAPI app
 ```
 
-FastAPI serves the static frontend files and all API routes on port 8000.
+FastAPI serves the static frontend files and all API routes on port 8000. It registers every `/api/*` route before mounting the static files at `/`, so the static mount never shadows the API.
 
 ### Docker Volume
 
@@ -514,7 +544,7 @@ docker run -v finally-data:/app/db -p 127.0.0.1:8000:8000 --env-file .env finall
 
 The port is bound to `127.0.0.1` so the app is reachable only from this machine. There is no login, so publishing it on all interfaces would let anyone on the network trade.
 
-The `db/` directory in the project root maps to `/app/db` in the container. The backend writes `finally.db` to this path.
+The named volume `finally-data` is mounted at `/app/db`, where the backend writes `finally.db` (`DB_PATH`). The repo's `db/` directory is not mounted; it is used only when the backend runs locally, outside Docker. The start scripts and `docker-compose.yml` use the same named volume.
 
 ### Start/Stop Scripts
 
@@ -596,9 +626,20 @@ Shared files:
 
 1. **Market Data** — complete.
 2. **Backend API** and **Frontend**, in parallel. The frontend builds against the shapes in Section 8 with mock data until the backend is ready.
-3. **LLM / Chat**, once Backend API has trade execution and watchlist changes as functions it can call.
+3. **LLM / Chat**, once Backend API has built the service functions below.
 4. **DevOps**, once the frontend produces a static build.
 5. **QA**, last, against the full container.
+
+### Backend Services for Chat
+
+Backend API builds these, and its own REST routes use them too, so manual and AI actions share one code path and the same error messages. LLM / Chat calls them and writes no SQL itself.
+
+- `app/services/portfolio.py`: `get_portfolio() -> dict`, in the shape of `GET /api/portfolio`
+- `app/services/trading.py`: `execute_trade(ticker: str, side: str, quantity: float) -> dict`, returning the `trade` object from `POST /api/portfolio/trade`. Raises `TradeError(message)` for any rejection
+- `app/services/watchlist.py`: `get_watchlist() -> list[dict]`, `add_ticker(ticker: str) -> dict`, `remove_ticker(ticker: str) -> None`. Raise `WatchlistError(message)` for a duplicate, a ticker not on the watchlist, or a bad ticker format
+- `app/services/chat_store.py`: `save_message(role: str, content: str, actions: dict | None) -> None` and `recent_messages(limit: int) -> list[dict]`
+
+Chat turns each `TradeError` or `WatchlistError` into `status: "failed"` with `error` set to the exception message. LLM / Chat owns both chat routes (`POST /api/chat` and `GET /api/chat/history`).
 
 Known issue for the Backend API agent: `create_stream_router` in `backend/app/market/stream.py` registers its route on a module-level router, so calling it twice registers the route twice. Call it once at startup.
 
